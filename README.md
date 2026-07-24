@@ -1,4 +1,4 @@
-# ww-flow
+# Physics-guided Invertible WW Regressor (ww-flow)
 
 Flow-based reconstruction tools for studying
 $H \to WW^\ast \to \ell\nu\ell\nu$ kinematics with conditional invertible neural
