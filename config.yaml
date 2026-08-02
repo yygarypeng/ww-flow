@@ -10,19 +10,13 @@ parameters:
     L_pad: 10.0
     # paper-style noisy-padding inverse consistency pass
     L_pad_noise: 10.0
-    # reverse consistency on generated [y_pred, z]
-    L_x_gen: 0.0
-    #  customized losses
-    # derived mass of W bosons
-    L_W: 10.0
-    # derived mass of Higgs and neutrinos
+    # optional derived Higgs-mass loss
     L_higgs: 5.0
-    L_neu_mass: 0.0
-    # monitoring losses
-    L_x_huber: 0.5
-  batch_size: 512
+  batch_size: 1024
   epochs: 1024
   learning_rate: 5.0e-5
+  # normalized-space floor for paper-style padding perturbations
+  padding_noise_scale: 0.05
   num_blocks: 16
   # observed variables dimension (2 lep + met)
   obs_dim: 10
@@ -30,12 +24,17 @@ parameters:
   lack_dim: 6
   # dataloader settings (set num_workers > 0 only if stable)
   # TODO: fix (sometimes) hang when num_workers > 0
-  num_workers: 2
+  num_workers: 0
   persistent_workers: false
   pin_memory: true
   prefetch_factor: 2
 
+data:
+  # null mirrors ww-pcres: use ggF_train, ggF_val, and ggF_test.
+  categories: null
+  max_events_per_category: null
+
 paths:
-  data_path: "/root/data/danning_h5/ypeng/mc20_qe_v4_recotruth_merged.h5"
+  data_path: "/root/data/danning_h5/ypeng/mc20_qe_v61_recotruth_merged.h5"
   project_name: "hww_inn_regressor"
   ckpt_path: "/root/work/ww-flow/logs/"

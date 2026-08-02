@@ -1,7 +1,6 @@
 import multiprocessing
 import numpy as np
-import ROOT
-from ROOT import TLorentzVector, TVector3
+from ROOT import TLorentzVector
 
 class Booster:
     def __init__(self, particles):
@@ -10,22 +9,25 @@ class Booster:
         """
         self.particles = particles
 
-    def _boost_to_rest_frame(self, vecs, boost_vec):
+    @staticmethod
+    def _boost_to_rest_frame(vecs, boost_vec):
         """Boosts all TLorentzVectors in vecs by -boost_vec."""
         for vec in vecs:
             vec.Boost(-boost_vec)
 
-    def _construct_basis(self, WpBoson, Beam_p):
+    @staticmethod
+    def _construct_basis(WpBoson, Beam_p):
         """Constructs orthogonal basis (k, r, n) in Higgs rest frame."""
-        k = TVector3(WpBoson.X(), WpBoson.Y(), WpBoson.Z()).Unit()
-        p = TVector3(Beam_p.X(), Beam_p.Y(), Beam_p.Z()).Unit()
+        k = WpBoson.Vect().Unit()
+        p = Beam_p.Vect().Unit()
         y = p.Dot(k)
-        r_length = np.sqrt(1 - y * y)
+        r_length = np.sqrt(1 - y * y + 1e-16)
         r = (1 / r_length) * (p - y * k)
         n = (1 / r_length) * (p.Cross(k))
-        return k, r, n
+        return n, r, k
 
-    def _map_to_basis(self, lepton, n, r, k):
+    @staticmethod
+    def _map_to_basis(lepton, n, r, k):
         """Maps lepton momentum to (n, r, k) basis."""
         lepton_vec = lepton.Vect()
         return TLorentzVector(
@@ -36,29 +38,41 @@ class Booster:
         )
 
     def w_rest_booster(self, part):
+        part = np.asarray(part, dtype=float).reshape(-1)
+        if part.size != 16:
+            raise ValueError(
+                f"Expected one event with 16 values, got shape {np.asarray(part).shape} and size {part.size}."
+            )
+
         WpBoson = TLorentzVector(*part[:4])
         WpLepton = TLorentzVector(*part[4:8])
         WnBoson = TLorentzVector(*part[8:12])
         WnLepton = TLorentzVector(*part[12:16])
         # Step 1: Construct Higgs 4-vector and boost all particles to Higgs rest frame
         Higgs = WpBoson + WnBoson
-        Beam_p = TLorentzVector(0, 0, 1, 1) # spatial-axis
+        Beam_p = TLorentzVector(0, 0, 1, 1) # dummy time and assign beam direction along +z
         Higgs_boost = Higgs.BoostVector()
-        self._boost_to_rest_frame([WpBoson, WpLepton, WnBoson, WnLepton, Beam_p], Higgs_boost)
+        self._boost_to_rest_frame([WpBoson, WpLepton, WnBoson, WnLepton], Higgs_boost)
 
         # Step 2: Construct orthogonal basis (k, r, n)
-        k, r, n = self._construct_basis(WpBoson, Beam_p)
+        n, r, k = self._construct_basis(WnBoson, Beam_p)
 
         # Step 3: Boost to W+ and W- rest frames
-        self._boost_to_rest_frame([WpBoson, WpLepton], WpBoson.BoostVector())
-        self._boost_to_rest_frame([WnBoson, WnLepton], WnBoson.BoostVector())
+        self._boost_to_rest_frame([WpLepton], WpBoson.BoostVector())
+        self._boost_to_rest_frame([WnLepton], WnBoson.BoostVector())
 
         # Step 4: Map leptons to (n, r, k) basis
         WpLp_k = self._map_to_basis(WpLepton, n, r, k)
         WnLp_k = self._map_to_basis(WnLepton, n, r, k)
 
-        w_rest_WpLepton = np.array([WpLp_k.X(), WpLp_k.Y(), WpLp_k.Z(), WpLp_k.T()]) # np.array([px, py, pz, energy])
-        w_rest_WnLepton = np.array([WnLp_k.X(), WnLp_k.Y(), WnLp_k.Z(), WnLp_k.T()])
+        w_rest_WpLepton = np.array(
+            [WpLp_k.Px(), WpLp_k.Py(), WpLp_k.Pz(), WpLp_k.E()],
+            dtype=float,
+        ).reshape(1, -1)
+        w_rest_WnLepton = np.array(
+            [WnLp_k.Px(), WnLp_k.Py(), WnLp_k.Pz(), WnLp_k.E()],
+            dtype=float,
+        ).reshape(1, -1)
 
         return w_rest_WpLepton, w_rest_WnLepton
 
@@ -68,7 +82,7 @@ class Booster:
 			# Retrieve the output from the pool
             results = list(pool.map(self.w_rest_booster, self.particles))
         w_rest_lp, w_rest_ln = zip(*results)
-        self.w_rest_lp, self.w_rest_ln = np.vstack(w_rest_lp), np.vstack(w_rest_ln)
+        self.w_rest_lp, self.w_rest_ln = np.concatenate(w_rest_lp), np.concatenate(w_rest_ln)
         
     def lep_4_in_w_rest(self):
         return self.w_rest_lp, self.w_rest_ln
@@ -78,11 +92,11 @@ class Booster:
         def theta(p4):
             p3_mag = np.sqrt(np.sum(np.square(p4[:, 0:3]), axis=1))  # Calculate the magnitude of the spatial components
             pz = p4[:, 2]  # Extract the pz component
-            return np.arccos(np.divide(pz, p3_mag)) / np.pi  # Normalize to [0, 1]
+            clamped = np.clip(np.divide(pz, p3_mag), -1.0, 1.0)
+            return np.arccos(clamped)
 
         def phi(p4):
-            phi = np.arctan2(p4[:, 1], p4[:, 0])  # Calculate the azimuthal angle
-            return phi / np.pi  # normalize to [-1, 1]
+            return np.arctan2(p4[:, 1], p4[:, 0])
 
         lead_theta = theta(self.w_rest_lp)
         lead_phi = phi(self.w_rest_lp)
@@ -104,7 +118,8 @@ class Booster:
 
         return xi_pos, xi_neg
     
-    def _cglmp(self, z_xp, z_xn, z_yp, z_yn):
+    @staticmethod
+    def _cglmp(z_xp, z_xn, z_yp, z_yn):
         """Calculate Bij (CGLMP values)."""
         tr_a = (np.divide(8, np.sqrt(3))) * (z_xp * z_xn + z_yp * z_yn)
         tr_b = 25 * (np.square(z_xp) - np.square(z_yp)) * (np.square(z_xn) - np.square(z_yn))

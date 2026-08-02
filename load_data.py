@@ -4,12 +4,60 @@ import h5py
 from physics import pt, eta, phi, deta, dphi, dr
 
 
-def load_particles_from_h5(filename):
+def select_categories(available_categories, categories=None):
+    """Select HDF5 categories. None means load all categories."""
+    available = list(available_categories)
+    if categories:
+        missing = sorted(set(categories) - set(available))
+        if missing:
+            raise ValueError(f"Requested HDF5 categories not found: {missing}. Available: {available}")
+        selected = list(categories)
+    else:
+        selected = available
+
+    if not selected:
+        raise ValueError(f"No HDF5 categories selected. Available: {available}")
+
+    return selected
+
+
+def split_categories(data_cfg, split):
+    explicit_categories = data_cfg.get(f"{split}_categories")
+    if explicit_categories is not None:
+        return explicit_categories
+
+    categories = data_cfg.get("categories")
+    if categories:
+        split_suffix = f"_{split}"
+        selected_categories = []
+        for category in categories:
+            category = str(category)
+            if category.endswith(("_train", "_val", "_test")):
+                if category.endswith(split_suffix):
+                    selected_categories.append(category)
+            else:
+                selected_categories.append(f"{category}{split_suffix}")
+
+        if not selected_categories:
+            raise ValueError(f"No categories selected for {split} split from data.categories")
+        return selected_categories
+
+    return [f"ggF_{split}"]
+
+
+def _read_dataset(dataset, max_events=None):
+    if max_events is not None and dataset.shape and dataset.shape[0] > max_events:
+        return dataset[:max_events]
+    return dataset[:]
+
+
+def load_particles_from_h5(filename, categories=None, max_events=None):
     result = {}
 
     with h5py.File(filename, "r") as f:
+        selected_categories = select_categories(f.keys(), categories=categories)
         # For each category (ggF_train, ggF_test, VBF_train, etc.)
-        for category_name in f.keys():
+        for category_name in selected_categories:
             category_data = {}
             
             # For each particle/object group within the category
@@ -19,14 +67,20 @@ def load_particles_from_h5(filename):
                 # Load datasets (numpy arrays)
                 if isinstance(f[category_name][group_name], h5py.Group):
                     for dataset_name in f[category_name][group_name].keys():
-                        group_data[dataset_name] = f[category_name][group_name][dataset_name][:]
+                        group_data[dataset_name] = _read_dataset(
+                            f[category_name][group_name][dataset_name],
+                            max_events=max_events,
+                        )
 
                     # Load attributes (scalars)
                     for attr_name, attr_value in f[category_name][group_name].attrs.items():
                         group_data[attr_name] = attr_value
                 else:
                     # Handle case where it's a dataset directly
-                    group_data = f[category_name][group_name][:]
+                    group_data = _read_dataset(
+                        f[category_name][group_name],
+                        max_events=max_events,
+                    )
 
                 category_data[group_name] = group_data
 
@@ -34,9 +88,13 @@ def load_particles_from_h5(filename):
 
     return result
 
-def load_data(data_path):
+def load_data(data_path, categories=None, max_events_per_category=None):
     
-    data = load_particles_from_h5(data_path)
+    data = load_particles_from_h5(
+        data_path,
+        categories=categories,
+        max_events=max_events_per_category,
+    )
 
     def col(a):
         return a.reshape(a.shape[0], -1)
@@ -122,20 +180,20 @@ def load_data(data_path):
             col(jet_py[:, 1]), #5
             col(jet_pz[:, 1]), #6
             col(jet_energy[:, 1]), #7
-            col(jet_px[:, 2]), #8
-            col(jet_py[:, 2]), #9
-            col(jet_pz[:, 2]), #10
-            col(jet_energy[:, 2]), #11
-            col(dilep_px), #12
-            col(dilep_py), #13
-            col(dilep_pz), #14
-            col(dilep_energy), #15
+            # col(jet_px[:, 2]), #8
+            # col(jet_py[:, 2]), #9
+            # col(jet_pz[:, 2]), #10
+            # col(jet_energy[:, 2]), #11
+            # col(dilep_px), #12
+            # col(dilep_py), #13
+            # col(dilep_pz), #14
+            # col(dilep_energy), #15
             col(deta_l1l2), #16
             col(dphi_llmet), #17
             col(dphi_l1met), #18 (l1 -> pos_lep; l2 -> neg_lep)
             col(dphi_l2met), #19
             col(dphi_l1l2), #20
-            col(dr_l1l2), #21
+            # col(dr_l1l2), #21
             # col(lep_pos_pt),
             # col(lep_neg_pt),
             # col(lep_pos_eta),
@@ -191,6 +249,23 @@ def load_data(data_path):
     print("Removed", (~valid_idx).sum(), "rows with NaN or infinite values")
 
     return train_obj, target_obj
+
+
+def load_presplit_data(data_path, data_cfg=None):
+    """Load train/validation/test arrays from HDF5 groups that are already split."""
+    data_cfg = {} if data_cfg is None else data_cfg
+    max_events = data_cfg.get("max_events_per_category")
+
+    splits = []
+    for split in ("train", "val", "test"):
+        categories = split_categories(data_cfg, split)
+        print(f"{split.capitalize()} categories:", ", ".join(categories))
+        splits.extend(load_data(
+            data_path,
+            categories=categories,
+            max_events_per_category=max_events,
+        ))
+    return tuple(splits)
 
 if __name__ == "__main__":
     from matplotlib import pyplot as plt

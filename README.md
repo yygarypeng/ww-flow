@@ -19,9 +19,10 @@ conditional INN based on FrEIA `AllInOneBlock` layers. The workflow is:
 1. Load reconstructed and truth objects from an HDF5 ntuple.
 2. Build reconstructed event observables and conditioning features.
 3. Build truth W-boson and neutrino targets.
-4. Standardize inputs and targets.
-5. Train a physics-assisted conditional INN with MMD, Huber, padding, and
-   physics-motivated losses.
+4. Fit reconstructed, W-coordinate, and physics-coordinate standardizers on
+   the training split only.
+5. Train a physics-assisted conditional INN with Huber, joint IMQ MMD, and
+   padding losses, plus an optional Higgs-mass loss.
 6. Use the notebook for post-training validation.
 
 Runtime options are controlled through [`config.yaml`](config.yaml).
@@ -34,9 +35,9 @@ Runtime options are controlled through [`config.yaml`](config.yaml).
 | [`config.yaml`](config.yaml) | Data path, output path, model dimensions, and hyperparameters |
 | [`model.py`](model.py) | Physics-assisted FrEIA INN and PyTorch Lightning module |
 | [`layers.py`](layers.py) | W-to-neutrino reversible block and attention-based conditional subnet |
-| [`losses.py`](losses.py) | MMD, Higgs-mass, and neutrino-mass loss functions |
+| [`losses.py`](losses.py) | Symmetric IMQ MMD and optional Higgs-mass loss functions |
 | [`load_data.py`](load_data.py) | HDF5 loading and feature construction |
-| [`data_module.py`](data_module.py) | Dataset standardization and train/validation/test dataloaders |
+| [`data_module.py`](data_module.py) | Pre-split train/validation/test datasets and deterministic dataloaders |
 | [`physics.py`](physics.py) | Basic kinematic helper functions |
 | [`ohbboosting.py`](ohbboosting.py) | ROOT-based boosts for helicity-basis studies |
 | [`visualize.ipynb`](visualize.ipynb) | Interactive post-training checks and plots |
@@ -47,34 +48,36 @@ Default values are defined in [`config.yaml`](config.yaml).
 
 | Parameter | Default | Notes |
 |-----------|---------|-------|
-| `data_path` | `/root/data/danning_h5/ypeng/mc20_qe_v4_recotruth_merged.h5` | Input HDF5 file |
+| `data_path` | `/root/data/danning_h5/ypeng/mc20_qe_v61_recotruth_merged.h5` | Input HDF5 file |
 | `project_name` | `hww_inn_regressor` | Log/checkpoint directory name |
 | `ckpt_path` | `/root/work/ww-flow/logs/` | Log root |
-| `batch_size` | `512` | Training batch size |
+| `batch_size` | `1024` | Training batch size |
 | `epochs` | `1024` | Maximum training epochs |
 | `learning_rate` | `5.0e-5` | AdamW learning rate |
+| `padding_noise_scale` | `0.05` | Positive normalized-space floor for padding perturbations |
 | `num_blocks` | `16` | Number of FrEIA coupling blocks |
 | `obs_dim` | `10` | Observed reco variables predicted as `y` |
 | `lack_dim` | `6` | Latent/sampled dimension `z` |
-| `num_workers` | `2` | DataLoader worker count |
+| `num_workers` | `0` | Conservative DataLoader worker count |
 | `persistent_workers` | `false` | DataLoader worker persistence |
 | `pin_memory` | `true` | DataLoader pinned-memory transfer |
 | `prefetch_factor` | `2` | DataLoader prefetch factor when workers are enabled |
+
+The `data` section mirrors the independent `ww-pcres` data selection contract.
+With `categories: null`, training uses the original `ggF_train`, `ggF_val`, and
+`ggF_test` HDF5 groups. `max_events_per_category` can cap each group for smoke
+tests without changing split membership.
 
 Active loss weights:
 
 | Loss | Weight | Meaning |
 |------|--------|---------|
-| `L_x` | `50.0` | MMD loss on reconstructed W/neutrino target variables |
+| `L_x` | `50.0` | Joint MMD over all eight generated and true W coordinates |
 | `L_y` | `10.0` | Huber loss on observed reco variables |
-| `L_z` | `10.0` | MMD loss encouraging Gaussian latent behavior |
-| `L_pad` | `10.0` | Padding reconstruction consistency |
-| `L_pad_noise` | `10.0` | Noisy-padding inverse consistency |
-| `L_x_gen` | `0.0` | Monitoring-only generated-target Huber loss |
-| `L_W` | `10.0` | MMD loss on reconstructed W masses |
+| `L_z` | `10.0` | Joint MMD of detached predicted `y` and `z` against `p(y)p(z)` |
+| `L_pad` | `10.0` | Zero loss on all eight padding coordinates |
+| `L_pad_noise` | `10.0` | Same-`[y,z]` noisy-padding inverse consistency |
 | `L_higgs` | `5.0` | Higgs-mass consistency loss |
-| `L_neu_mass` | `0.0` | Neutrino-mass consistency monitor |
-| `L_x_huber` | `0.5` | Huber reconstruction loss on W/neutrino targets |
 
 ## Data Layout
 
@@ -85,8 +88,11 @@ Active loss weights:
 | `train_obj` / `llvv` | `(N, 23)` | Reconstructed observables and conditioning features |
 | `target_obj` / `ww` | `(N, 16)` | Raw truth W-boson and neutrino target variables |
 
-Rows containing NaN or infinite values are removed after all categories are
-concatenated.
+Rows containing NaN or infinite values are removed within each selected HDF5
+category. The original train, validation, and test groups remain separate.
+Standardization statistics are fitted only on the training group and reused for
+validation and test data. The physics coordinates have their own dedicated
+eight-dimensional `StandardScaler`.
 
 ### Reconstructed Feature Tensor
 
@@ -118,10 +124,9 @@ The raw target tensor has 16 columns:
 | `11:14` | truth anti-neutrino momentum `px`, `py`, `pz` |
 | `14:16` | massless neutrino placeholders |
 
-The physics block uses the first 8 target variables and the observed lepton
-features to convert between W-boson and neutrino representations.
-Training passes `X[..., :8]` into the INN while retaining the full 16-column
-target scaler for the physics block and physical losses.
+The model consumes the first eight target variables. The remaining truth
+neutrino columns are not flow coordinates; neutrino momenta are derived from W
+and reco lepton momenta, and neutrino energies are exactly `|p|`.
 
 ### Effective Model Dimensions
 
@@ -143,12 +148,40 @@ The active model in [`model.py`](model.py) combines two pieces:
 
 | Component | Role |
 |-----------|------|
-| `WtoNeutrinoBlock` | Reversible physics block that maps W-boson variables and lepton observables to neutrino variables, and back |
+| `WtoNeutrinoBlock` | Exact conditional bijection between eight W coordinates and eight physics coordinates |
 | FrEIA `GraphINN` | Conditional normalizing flow over the standardized internal representation |
+
+Checkpoints created before the bijective coordinate change are incompatible
+with the current model. They must be retrained or explicitly migrated; do not
+load them by disabling PyTorch's `weights_only` safety checks.
 
 The conditional flow uses an attention-based `CondNet` in [`layers.py`](layers.py).
 It embeds the INN half-state plus condition tokens for the two leading jets and
 angular high-level features.
+
+For fixed normalized reco
+`y = [lep0(px,py,pz,E), lep1(px,py,pz,E), MET(px,py)]`, the physics layout is:
+
+```text
+[delta_nu_px, delta_nu_py, nu0_pz, nu1_pz,
+ dmet_px, dmet_py, energy_slack0, energy_slack1]
+```
+
+Here `nu_i momentum = W_i momentum - lepton_i momentum`,
+`dMET = MET - (nu0_T + nu1_T)`, and
+`energy_slack_i = log(E_Wi - |p_Wi|)`. The stable forward expression is
+`2 log(m_Wi) - log(E_Wi + |p_Wi|)` and requires finite, strictly positive W
+masses. In reverse, `total_nu_T = MET - dMET`, the transverse momentum is split
+with `delta_nu_T`, and `gap = exp(energy_slack)` gives
+`m_W = sqrt(gap * (2 |p_W| + gap))`. No clipping is used in this bijection.
+Neutrino energies used for reconstruction or diagnostics are exactly the norm
+of the corresponding three-momentum, so neutrinos are structurally massless.
+
+The requested nominal flow remains `x(8) + pad(8) -> y(10) + z(6)`. Reco `y`
+also conditions the physics transformation in both directions. Consequently,
+this architecture does not satisfy the paper's strict premise that the full
+forward map is a deterministic function of `x` alone, so its asymptotic
+deterministic-forward posterior theorem does not apply directly.
 
 ## Installation
 
@@ -188,15 +221,16 @@ python train.py --wandb
 
 Important runtime behavior:
 
-- If the configured checkpoint directory already exists, `train.py` removes it
-  before starting a fresh training run.
+- If the configured checkpoint project directory already exists, `train.py`
+  raises `FileExistsError`; choose another `project_name` or explicitly
+  remove/archive the existing directory.
 - The trainer uses GPU automatically when `torch.cuda.is_available()` is true.
 - Checkpointing monitors `val_loss` and keeps only the best checkpoint.
 - CSV logs are written under `logs/<project_name>/log/`.
 
 ## Notes
 
-- The HDF5 loader concatenates all top-level categories in the input file.
+- The HDF5 loader selects the configured pre-split categories independently.
 - Jet conditioning uses the leading two jet slots.
 - Jet slots with exactly zero four-vectors are masked in the attention-based
   conditional subnet.
